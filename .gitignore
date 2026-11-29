@@ -30,3 +30,7 @@ outputs/
 *.ckpt
 *.log
 *.pid
+
+# Personal notes
+Critique.md
+sdvae_residualUL_pivot.md

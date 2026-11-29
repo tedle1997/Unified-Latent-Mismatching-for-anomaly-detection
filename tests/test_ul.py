@@ -12,6 +12,7 @@ from flow_mismatching.ul import (
     decoder_sigmoid_weight_eps,
     decoder_sigmoid_weight_fm_velocity,
     encode_with_fixed_noise,
+    estimate_ul_bitrate_nats_per_dim,
     fm_prior_elbo_nats,
     fm_t_to_logsnr,
     logsnr_to_sigma0,
@@ -161,3 +162,44 @@ def test_latent_unet_and_scoring_upsample():
     assert smooth.shape == (128, 128)
     score = image_score(smooth)
     assert math.isfinite(score) and score >= 0.0
+
+
+def test_elbo_heatmap_matches_bitrate_estimator():
+    """Spatial ELBO heatmap (mean + elbo + midpoint) averages to exact UL bitrate nats/dim."""
+    torch.manual_seed(7)
+    model = UNetModel(
+        in_channels=4,
+        out_channels=4,
+        model_channels=32,
+        num_res_blocks=1,
+        channel_mult=(1, 2),
+        attention_resolutions=(4,),
+        num_head_channels=16,
+        num_classes=None,
+    )
+    z = torch.randn(1, 4, 8, 8)
+    sigma0 = 0.08
+    t1 = sigma0_to_fm_t1(sigma0)
+
+    gen1 = torch.Generator().manual_seed(123)
+    hmap_elbo = anomaly_heatmap(
+        model,
+        z,
+        num_paths=4,
+        num_steps=6,
+        aggregation="mean",
+        t_range=(0.0, t1),
+        time_weight="elbo",
+        time_grid="midpoint",
+        generator=gen1,
+    )
+    gen2 = torch.Generator().manual_seed(123)
+    nats_per_dim = estimate_ul_bitrate_nats_per_dim(
+        model,
+        z,
+        sigma0=sigma0,
+        num_paths=4,
+        num_steps=6,
+        generator=gen2,
+    )
+    assert math.isclose(float(hmap_elbo.sum()) / float(z.numel()), nats_per_dim, rel_tol=1e-5)

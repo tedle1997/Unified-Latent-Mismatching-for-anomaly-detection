@@ -142,8 +142,8 @@ def parse_args():
     ul = parser.add_argument_group("Unified Latents (--space ul / ul_dino)")
     ul.add_argument("--ul_sigma0", type=float, default=0.08, help="fixed encoder noise std sigma_0 (default 0.08)")
     ul.add_argument("--ul_channels", type=int, default=None, help="latent channel count C (default: 8 for ul, 16 for ul_dino)")
-    ul.add_argument("--ul_downsample", type=int, choices=[2, 4, 8], default=4,
-                    help="spatial downsampling factor for --space ul (4 -> 32x32, 8 -> 16x16 at img_size=128)")
+    ul.add_argument("--ul_downsample", type=int, choices=[1, 2, 4, 8], default=4,
+                    help="spatial downsampling factor for --space ul (1 -> 128x128, 2 -> 64x64, 4 -> 32x32, 8 -> 16x16 at img_size=128)")
     ul.add_argument("--ul_enc_channels", type=int, default=64, help="base channels of UL encoder E_psi")
     ul.add_argument("--ul_adapter_type", choices=["mlp", "conv"], default="mlp", help="UL adapter type for --space ul_dino")
     ul.add_argument("--ul_adapter_hidden", type=int, default=256, help="hidden channels of DINOv2 UL adapter")
@@ -287,15 +287,24 @@ def save_ul_reconstructions(
 
 
 def build_unet_for_space(args, in_channels: int, num_classes, latent_spatial: int | None = None):
-    if args.space == "pixel":
+    if args.space == "pixel" or (latent_spatial is not None and latent_spatial >= 128):
+        # Full-resolution 6-stage U-Net (matches A0 pixel baseline: 128->4 with attention at <=32x32).
         model_channels = args.model_channels if args.model_channels is not None else 64
         num_res_blocks = args.num_res_blocks if args.num_res_blocks is not None else 3
         channel_mult = tuple(args.channel_mult) if args.channel_mult is not None else (1, 1, 2, 2, 4, 4)
         attention_resolutions = (
             tuple(args.attention_resolutions) if args.attention_resolutions is not None else (4, 8, 16, 32)
         )
+    elif latent_spatial is not None and latent_spatial >= 64:
+        # 4-stage U-Net for 64x64 latents (attention at 16x16 and 8x8).
+        model_channels = args.model_channels if args.model_channels is not None else 64
+        num_res_blocks = args.num_res_blocks if args.num_res_blocks is not None else 2
+        channel_mult = tuple(args.channel_mult) if args.channel_mult is not None else (1, 2, 2, 4)
+        attention_resolutions = (
+            tuple(args.attention_resolutions) if args.attention_resolutions is not None else (4, 8)
+        )
     else:
-        # Compact 3-stage latent U-Net (~20M params at model_channels=96).
+        # Compact 3-stage latent U-Net (~40M params at model_channels=96).
         model_channels = args.model_channels if args.model_channels is not None else 96
         num_res_blocks = args.num_res_blocks if args.num_res_blocks is not None else 2
         channel_mult = tuple(args.channel_mult) if args.channel_mult is not None else (1, 2, 4)

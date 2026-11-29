@@ -41,7 +41,7 @@ class _EncResBlock(nn.Module):
 class ULEncoder(nn.Module):
     """Deterministic convolutional encoder mapping [B, 3, H, W] -> [B, latent_channels, H/ds, W/ds].
 
-    Supports power-of-2 downsampling factors (4 -> 32x32 from 128x128; 8 -> 16x16 from 128x128).
+    Supports power-of-2 downsampling factors (1 -> 128x128, 2 -> 64x64, 4 -> 32x32, 8 -> 16x16 from 128x128).
     """
 
     def __init__(
@@ -54,8 +54,8 @@ class ULEncoder(nn.Module):
         dropout: float = 0.0,
     ):
         super().__init__()
-        if downsample not in (2, 4, 8, 16):
-            raise ValueError(f"downsample must be one of (2, 4, 8, 16), got {downsample}")
+        if downsample not in (1, 2, 4, 8, 16):
+            raise ValueError(f"downsample must be one of (1, 2, 4, 8, 16), got {downsample}")
         self.in_channels = int(in_channels)
         self.latent_channels = int(latent_channels)
         self.base_channels = int(base_channels)
@@ -127,8 +127,8 @@ class ULDiffusionDecoder(nn.Module):
         num_classes: int | None = None,
     ):
         super().__init__()
-        if downsample not in (2, 4, 8, 16):
-            raise ValueError(f"downsample must be one of (2, 4, 8, 16), got {downsample}")
+        if downsample not in (1, 2, 4, 8, 16):
+            raise ValueError(f"downsample must be one of (1, 2, 4, 8, 16), got {downsample}")
         self.img_channels = int(img_channels)
         self.latent_channels = int(latent_channels)
         self.downsample = int(downsample)
@@ -143,21 +143,28 @@ class ULDiffusionDecoder(nn.Module):
 
         # Learned upsampler mapping z_0 [B, C_z, H/ds, W/ds] -> [B, cond_channels, H, W].
         num_up = int(round(math.log2(self.downsample)))
-        up_layers = [nn.Conv2d(self.latent_channels, max(32, self.cond_channels * 2), 3, padding=1)]
-        ch = max(32, self.cond_channels * 2)
-        for i in range(num_up):
-            next_ch = self.cond_channels if i == num_up - 1 else ch
-            up_layers.extend(
-                [
-                    _gn(ch),
-                    nn.SiLU(),
-                    nn.Upsample(scale_factor=2, mode="nearest"),
-                    nn.Conv2d(ch, next_ch, 3, padding=1),
-                ]
+        if num_up == 0:
+            self.cond_upsampler = nn.Sequential(
+                nn.Conv2d(self.latent_channels, self.cond_channels, 3, padding=1),
+                _gn(self.cond_channels),
+                nn.SiLU(),
             )
-            ch = next_ch
-        up_layers.extend([_gn(ch), nn.SiLU()])
-        self.cond_upsampler = nn.Sequential(*up_layers)
+        else:
+            up_layers = [nn.Conv2d(self.latent_channels, max(32, self.cond_channels * 2), 3, padding=1)]
+            ch = max(32, self.cond_channels * 2)
+            for i in range(num_up):
+                next_ch = self.cond_channels if i == num_up - 1 else ch
+                up_layers.extend(
+                    [
+                        _gn(ch),
+                        nn.SiLU(),
+                        nn.Upsample(scale_factor=2, mode="nearest"),
+                        nn.Conv2d(ch, next_ch, 3, padding=1),
+                    ]
+                )
+                ch = next_ch
+            up_layers.extend([_gn(ch), nn.SiLU()])
+            self.cond_upsampler = nn.Sequential(*up_layers)
 
         self.unet = UNetModel(
             in_channels=self.img_channels + self.cond_channels,

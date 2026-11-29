@@ -12,11 +12,11 @@ from flow_mismatching.utils import get_model_config, load_ul_components
 from train import _ULSystem
 
 
-@pytest.mark.parametrize("downsample", [4, 8])
+@pytest.mark.parametrize("downsample", [1, 4, 8])
 def test_ul_encoder_decoder_shapes_and_gradients(downsample: int):
     torch.manual_seed(0)
-    c_lat = 8
-    img_sz = 64
+    c_lat = 3 if downsample == 1 else 8
+    img_sz = 32 if downsample == 1 else 64
     lat_sz = img_sz // downsample
     sigma0 = 0.08
     t1 = sigma0_to_fm_t1(sigma0)

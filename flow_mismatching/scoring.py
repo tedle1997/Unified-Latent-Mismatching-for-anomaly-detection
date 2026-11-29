@@ -32,6 +32,8 @@ def anomaly_heatmap(
     amp_dtype: Optional[torch.dtype] = None,
     generator: Optional[torch.Generator] = None,
     output_size: Optional[Union[int, Tuple[int, int]]] = None,
+    time_weight: str = "power",
+    time_grid: str = "interior",
 ) -> torch.Tensor:
     """Pixel-wise velocity mismatch heatmap of a single image or latent map.
 
@@ -40,7 +42,7 @@ def anomaly_heatmap(
         image: normalized image or latent tensor of shape [1, C, H, W].
         num_paths: K, the number of Gaussian noise samples (paths).
         num_steps: T, the number of evenly spaced time steps strictly inside ``t_range``.
-        power: r in the time weight w(t) = t^r.
+        power: r in the time weight w(t) = t^r (used when ``time_weight="power"``).
         aggregation: "min" or "mean" over the K paths.
         class_idx: class label for a class-conditional model, None otherwise.
         t_range: (t0, t1) with 0 <= t0 < t1 <= 1; the endpoints themselves are excluded.
@@ -49,6 +51,10 @@ def anomaly_heatmap(
         generator: random generator for the noise (the global one if None).
         output_size: optional (H_out, W_out) or int to bilinearly upsample the [H, W] heatmap
             before returning (e.g., mapping latent-grid heatmaps to ground-truth mask resolution).
+        time_weight: "power" (default w(t) = t^r with outer sqrt) or "elbo" (exact Flow-Matching
+            ELBO integrand (t1 - t0) * t / (1 - t) in nats per spatial location, no outer sqrt).
+        time_grid: "interior" (default linspace(t0, t1, T+2)[1:-1]) or "midpoint" (unbiased
+            Riemann midpoint grid t0 + (i + 0.5) * (t1 - t0) / T).
 
     Returns:
         Heatmap of shape [H, W] (or ``output_size``) in float32.
@@ -57,6 +63,10 @@ def anomaly_heatmap(
         raise ValueError(f"Expected a single image of shape [1, C, H, W], got {tuple(image.shape)}")
     if aggregation not in ("min", "mean"):
         raise ValueError(f"aggregation must be 'min' or 'mean', got {aggregation!r}")
+    if time_weight not in ("power", "elbo"):
+        raise ValueError(f"time_weight must be 'power' or 'elbo', got {time_weight!r}")
+    if time_grid not in ("interior", "midpoint"):
+        raise ValueError(f"time_grid must be 'interior' or 'midpoint', got {time_grid!r}")
     t0, t1 = t_range
     if not 0.0 <= t0 < t1 <= 1.0:
         raise ValueError(f"Require 0 <= t0 < t1 <= 1, got t_range={t_range}")
@@ -68,14 +78,20 @@ def anomaly_heatmap(
     _, c, h, w = image.shape
     use_amp = amp_dtype is not None and device.type == "cuda"
 
-    # T interior points of an evenly spaced grid on [t0, t1].
-    times = torch.linspace(t0, t1, steps=num_steps + 2, device=device, dtype=torch.float32)[1:-1]
+    if time_grid == "interior":
+        # T interior points of an evenly spaced grid on [t0, t1].
+        times = torch.linspace(t0, t1, steps=num_steps + 2, device=device, dtype=torch.float32)[1:-1]
+    else:
+        # Unbiased Riemann midpoint quadrature on (t0, t1).
+        dt = (t1 - t0) / float(num_steps)
+        times = t0 + (torch.arange(num_steps, device=device, dtype=torch.float32) + 0.5) * dt
 
     x0 = torch.randn(num_paths, c, h, w, device=device, dtype=image.dtype, generator=generator)
     x1 = image.expand(num_paths, -1, -1, -1)
     target = (x1 - x0).float()  # geometric velocity, constant along each path
 
     heat = torch.zeros(h, w, device=device, dtype=torch.float32)
+    span = float(t1 - t0)
     for t in times:
         xt = (1.0 - t) * x0 + t * x1
         t_batch = torch.full((num_paths,), float(t), device=device, dtype=torch.float32)
@@ -91,9 +107,13 @@ def anomaly_heatmap(
             mismatch = mismatch.min(dim=0).values
         else:
             mismatch = mismatch.mean(dim=0)
-        heat += t.pow(power) * mismatch
+        if time_weight == "power":
+            heat += t.pow(power) * mismatch
+        else:
+            t_clamped = t.clamp(max=1.0 - 1e-6)
+            heat += span * (t_clamped / (1.0 - t_clamped)) * mismatch
 
-    out = (heat / num_steps).sqrt()
+    out = (heat / num_steps).sqrt() if time_weight == "power" else (heat / num_steps)
     if output_size is not None:
         size = (int(output_size), int(output_size)) if isinstance(output_size, int) else (int(output_size[0]), int(output_size[1]))
         if tuple(out.shape) != size:

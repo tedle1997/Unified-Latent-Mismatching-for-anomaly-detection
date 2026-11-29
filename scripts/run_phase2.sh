@@ -85,6 +85,24 @@ case "$STAGE" in
     python evaluate.py --dataset mvtec --data_root "$DATA_ROOT" --ckpt "$CKPT" \
       --aggregation min --t1 1.0 --no-diag_bitrate --output_dir "${RESULTS_DIR}/B_hi_ul_s016_min_t1"
     ;;
+  train_b_128)
+    # Full-resolution 128x128x3 UL diagnostic (A0-matched 6-stage prior, sigma0=0.08, eff batch=32).
+    python train.py \
+      --dataset mvtec --space ul --data_root "$DATA_ROOT" \
+      --no-class_cond --ul_sigma0 0.08 --ul_channels 3 --ul_downsample 1 \
+      --ul_enc_channels 64 --ul_dec_channels 32 --ul_decoder_bias 4.0 --ul_loss_factor 2.5 --ul_prior_warmup_epochs 5 \
+      --epochs 600 --batch_size 16 --accumulation_steps 2 --save_every 100 --num_samples 16 --ode_steps 50 \
+      --output_dir "${RUNS_DIR}/B_128_ul_s008" --resume
+    ;;
+  eval_b_128)
+    CKPT="${2:-${RUNS_DIR}/B_128_ul_s008/ckpt_epoch0600.pt}"
+    python evaluate.py --dataset mvtec --data_root "$DATA_ROOT" --ckpt "$CKPT" \
+      --aggregation min --save_vis --output_dir "${RESULTS_DIR}/B_128_ul_s008_min"
+    python evaluate.py --dataset mvtec --data_root "$DATA_ROOT" --ckpt "$CKPT" \
+      --aggregation mean --no-diag_bitrate --output_dir "${RESULTS_DIR}/B_128_ul_s008_mean"
+    python evaluate.py --dataset mvtec --data_root "$DATA_ROOT" --ckpt "$CKPT" \
+      --aggregation min --t1 1.0 --no-diag_bitrate --output_dir "${RESULTS_DIR}/B_128_ul_s008_min_t1"
+    ;;
   cache_b1_stage2)
     CKPT="${2:-${RUNS_DIR}/B1_ul_s008/ckpt_epoch0600.pt}"
     python scripts/precompute_latents.py \
@@ -111,7 +129,7 @@ case "$STAGE" in
       --output_dir "${RESULTS_DIR}/B1_ul_s008_stage2_mean"
     ;;
   *)
-    echo "Usage: bash scripts/run_phase2.sh {train_b1|eval_b1|diag_b1_ood|cache_b1_stage2|train_b1_stage2|eval_b1_stage2|train_b_lo|eval_b_lo|train_b_hi|eval_b_hi} [ckpt]"
+    echo "Usage: bash scripts/run_phase2.sh {train_b1|eval_b1|diag_b1_ood|cache_b1_stage2|train_b1_stage2|eval_b1_stage2|train_b_lo|eval_b_lo|train_b_hi|eval_b_hi|train_b_128|eval_b_128} [ckpt]"
     exit 1
     ;;
 esac

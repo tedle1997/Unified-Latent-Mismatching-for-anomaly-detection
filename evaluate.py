@@ -75,6 +75,10 @@ def parse_args():
     fm.add_argument("--t1", type=float, default=None,
                     help="upper time bound (default: 1.0 for pixel/vae, or UL sigma0-aligned t1 for ul)")
     fm.add_argument("--power", type=float, default=2.0, help="r in the time weight w(t) = t^r")
+    fm.add_argument("--time_weight", choices=["power", "elbo"], default="power",
+                    help="time weighting: 'power' (w(t)=t^r + sqrt) or 'elbo' (exact FM ELBO (t1-t0)*t/(1-t) nats)")
+    fm.add_argument("--time_grid", choices=["interior", "midpoint"], default="interior",
+                    help="timestep grid on (t0, t1): 'interior' (linspace[1:-1]) or 'midpoint' (Riemann midpoints)")
     fm.add_argument("--aggregation", choices=["min", "mean"], default="min", help="aggregation over the paths")
     fm.add_argument("--gauss_ksize", type=int, default=9, help="Gaussian smoothing kernel size; 1 disables it")
     fm.add_argument("--gauss_sigma", type=float, default=3.0, help="Gaussian smoothing sigma")
@@ -211,6 +215,8 @@ def evaluate_class(
             amp_dtype=amp_dtype,
             generator=generator,
             output_size=(args.img_size, args.img_size),
+            time_weight=args.time_weight,
+            time_grid=args.time_grid,
         )
         heatmap = gaussian_smooth(heatmap, args.gauss_ksize, args.gauss_sigma)
         score = image_score(heatmap, args.topk_ratio, args.lam)
