@@ -299,9 +299,105 @@ class DINOULAdapter(nn.Module):
         }
 
 
-def build_ul_decoder_from_config(cfg: Dict[str, Any]) -> ULDiffusionDecoder:
+def spatial_grad_l1(x_hat: torch.Tensor, x_true: torch.Tensor) -> torch.Tensor:
+    """Per-sample mean L1 error on horizontal and vertical first-order spatial gradients."""
+    dx_hat = x_hat[:, :, :, 1:] - x_hat[:, :, :, :-1]
+    dx_true = x_true[:, :, :, 1:] - x_true[:, :, :, :-1]
+    dy_hat = x_hat[:, :, 1:, :] - x_hat[:, :, :-1, :]
+    dy_true = x_true[:, :, 1:, :] - x_true[:, :, :-1, :]
+    return 0.5 * ((dx_hat - dx_true).abs().mean(dim=(1, 2, 3)) + (dy_hat - dy_true).abs().mean(dim=(1, 2, 3)))
+
+
+class ULDetDecoder(nn.Module):
+    """Train-only deterministic residual pixel decoder D_det(z_0) -> x_hat (no x_t diffusion shortcut).
+
+    Discarded at test time just like ULDiffusionDecoder, while preventing stochastic texture offloading
+    during UL training. Uses bilinear upsampling and mirrors ULEncoder channel progression.
+    """
+
+    def __init__(
+        self,
+        img_channels: int = 3,
+        latent_channels: int = 8,
+        downsample: int = 4,
+        base_channels: int = 64,
+        num_res_blocks: int = 2,
+        dropout: float = 0.0,
+    ):
+        super().__init__()
+        if downsample not in (1, 2, 4, 8, 16):
+            raise ValueError(f"downsample must be one of (1, 2, 4, 8, 16), got {downsample}")
+        self.img_channels = int(img_channels)
+        self.latent_channels = int(latent_channels)
+        self.downsample = int(downsample)
+        self.base_channels = int(base_channels)
+        self.num_res_blocks = int(num_res_blocks)
+        self.dropout = float(dropout)
+
+        num_up = int(round(math.log2(self.downsample)))
+        ch = min(self.base_channels * (2 ** max(num_up - 1, 0)), 256)
+        self.stem = nn.Conv2d(self.latent_channels, ch, 3, padding=1)
+        self.pre = nn.Sequential(*[_EncResBlock(ch, ch, dropout=self.dropout) for _ in range(self.num_res_blocks)])
+
+        ups = []
+        for i in range(num_up):
+            rem = num_up - 1 - i
+            next_ch = min(self.base_channels * (2 ** max(rem - 1, 0)), 256) if rem > 0 else self.base_channels
+            layers = [
+                nn.Upsample(scale_factor=2, mode="bilinear", align_corners=False),
+                nn.Conv2d(ch, next_ch, 3, padding=1),
+                *[_EncResBlock(next_ch, next_ch, dropout=self.dropout) for _ in range(self.num_res_blocks)],
+            ]
+            ups.append(nn.Sequential(*layers))
+            ch = next_ch
+        self.ups = nn.ModuleList(ups)
+        self.head = nn.Sequential(_gn(ch), nn.SiLU(), nn.Conv2d(ch, self.img_channels, 3, padding=1))
+
+    def forward(self, z_0: torch.Tensor) -> torch.Tensor:
+        h = self.pre(self.stem(z_0))
+        for up in self.ups:
+            h = up(h)
+        return self.head(h)
+
+    @torch.inference_mode()
+    def sample(
+        self,
+        z_0: torch.Tensor,
+        img_shape: Tuple[int, int] | None = None,
+        steps: int = 1,
+        extra: Dict | None = None,
+        amp_dtype: torch.dtype | None = None,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Deterministic single-pass reconstruction from noisy latent z_0 (API-compatible with ULDiffusionDecoder)."""
+        del steps, extra, generator
+        use_amp = amp_dtype is not None and z_0.device.type == "cuda"
+        with torch.autocast(z_0.device.type, dtype=amp_dtype, enabled=use_amp):
+            out = self.forward(z_0).float()
+        if img_shape is not None and tuple(out.shape[-2:]) != tuple(img_shape):
+            out = F.interpolate(out, size=img_shape, mode="bilinear", align_corners=False)
+        return out
+
+    def config_dict(self) -> Dict[str, Any]:
+        return {
+            "type": "ul_det_decoder",
+            "img_channels": self.img_channels,
+            "latent_channels": self.latent_channels,
+            "downsample": self.downsample,
+            "base_channels": self.base_channels,
+            "num_res_blocks": self.num_res_blocks,
+            "dropout": self.dropout,
+        }
+
+
+def build_ul_decoder_from_config(cfg: Dict[str, Any]) -> nn.Module:
+    dec_type = cfg.get("type", "ul_diff_decoder")
     kwargs = {k: v for k, v in cfg.items() if k != "type"}
-    for key in ("channel_mult", "attention_resolutions"):
-        if key in kwargs and isinstance(kwargs[key], list):
-            kwargs[key] = tuple(kwargs[key])
-    return ULDiffusionDecoder(**kwargs)
+    if dec_type == "ul_det_decoder":
+        return ULDetDecoder(**kwargs)
+    if dec_type == "ul_diff_decoder":
+        for key in ("channel_mult", "attention_resolutions"):
+            if key in kwargs and isinstance(kwargs[key], list):
+                kwargs[key] = tuple(kwargs[key])
+        return ULDiffusionDecoder(**kwargs)
+    raise ValueError(f"Unsupported UL decoder type: {dec_type!r}")

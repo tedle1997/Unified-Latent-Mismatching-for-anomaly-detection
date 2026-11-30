@@ -163,7 +163,8 @@ def evaluate_class(
         "recon_mse_normal_px": [],
         "recon_mse_anomalous_px": [],
     }
-    recon_count = 0
+    recon_norm_count = 0
+    recon_anom_count = 0
 
     for idx, batch in enumerate(tqdm(loader, desc=class_name, leave=False)):
         if use_cache:
@@ -243,8 +244,15 @@ def evaluate_class(
             else:
                 ul_diag["anomalous_nats_per_dim"].append(nats_d)
 
-        if is_ul and ul_decoder is not None and recon_count < args.diag_recon_max_per_class:
-            recon_count += 1
+        want_recon = (
+            (lbl_int == 0 and recon_norm_count < args.diag_recon_max_per_class)
+            or (lbl_int == 1 and recon_anom_count < args.diag_recon_max_per_class)
+        )
+        if is_ul and ul_decoder is not None and want_recon:
+            if lbl_int == 0:
+                recon_norm_count += 1
+            else:
+                recon_anom_count += 1
             z0 = encode_with_fixed_noise(score_input, sigma0=ul_sigma0)
             extra = {"label": torch.tensor([class_idx], device=device, dtype=torch.long)} if class_idx is not None else {}
             if space == "ul":

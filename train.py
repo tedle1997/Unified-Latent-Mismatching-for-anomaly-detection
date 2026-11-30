@@ -48,7 +48,7 @@ from flow_mismatching.ul import (
     sigma0_to_alpha_sigma,
     sigma0_to_fm_t1,
 )
-from flow_mismatching.ul_models import DINOULAdapter, ULDiffusionDecoder, ULEncoder
+from flow_mismatching.ul_models import DINOULAdapter, ULDetDecoder, ULDiffusionDecoder, ULEncoder, spatial_grad_l1
 from flow_mismatching.unet import UNetModel
 from flow_mismatching.utils import (
     denormalize,
@@ -61,13 +61,14 @@ from flow_mismatching.utils import (
 
 
 class _ULSystem(nn.Module):
-    """Joint container for Unified Latents (encoder/adapter + prior + train-only diffusion decoder)."""
+    """Joint container for Unified Latents (encoder/adapter + prior + train-only decoder)."""
 
-    def __init__(self, encoder: nn.Module, prior: UNetModel, decoder: ULDiffusionDecoder):
+    def __init__(self, encoder: nn.Module, prior: UNetModel, decoder: nn.Module, decoder_type: str = "diff"):
         super().__init__()
         self.encoder = encoder
         self.prior = prior
         self.decoder = decoder
+        self.decoder_type = decoder_type
 
     def forward(
         self,
@@ -84,6 +85,8 @@ class _ULSystem(nn.Module):
         loss_factor: float,
         extra: dict,
         prior_weight: float = 1.0,
+        det_weight: float = 10.0,
+        det_grad_weight: float = 1.0,
     ):
         z_clean = self.encoder(enc_in)
 
@@ -93,20 +96,27 @@ class _ULSystem(nn.Module):
         v_z_pred = self.prior(z_t, t_z, extra=extra)
         prior_nats = fm_prior_elbo_nats(v_z_pred, z_clean - eps_z, t_z, t1)
 
-        # 2. UL train-only diffusion decoder conditioned on fixed-noise latent z_0.
+        # 2. UL train-only decoder conditioned on fixed-noise latent z_0.
         z_0 = encode_with_fixed_noise(z_clean, sigma0=sigma0, noise=eps_z0)
-        t_x_view = t_x.view(-1, 1, 1, 1)
-        x_t = (1.0 - t_x_view) * eps_x + t_x_view * x_target
-        v_x_pred = self.decoder(x_t, t_x, z_0, extra=extra)
-        dec_sq_err = (v_x_pred.float() - (x_target.float() - eps_x.float())).pow(2).flatten(1).sum(dim=1)
-        dec_w = decoder_sigmoid_weight_fm_velocity(t_x, bias=decoder_bias, loss_factor=loss_factor)
-        dec_nats = dec_w * dec_sq_err
-
-        # Put both terms on the exact same per-image-dimension ELBO scale (nats per pixel dim).
         img_dims = float(x_target[0].numel())
         lat_dims = float(z_clean[0].numel())
         loss_prior = (prior_nats / img_dims).mean()
-        loss_dec = (dec_nats / img_dims).mean()
+
+        if self.decoder_type == "det":
+            x_hat = self.decoder(z_0).float()
+            x_f = x_target.float()
+            l1_px = (x_hat - x_f).abs().mean(dim=(1, 2, 3))
+            l1_grad = spatial_grad_l1(x_hat, x_f)
+            loss_dec = float(det_weight) * (l1_px + float(det_grad_weight) * l1_grad).mean()
+        else:
+            t_x_view = t_x.view(-1, 1, 1, 1)
+            x_t = (1.0 - t_x_view) * eps_x + t_x_view * x_target
+            v_x_pred = self.decoder(x_t, t_x, z_0, extra=extra)
+            dec_sq_err = (v_x_pred.float() - (x_target.float() - eps_x.float())).pow(2).flatten(1).sum(dim=1)
+            dec_w = decoder_sigmoid_weight_fm_velocity(t_x, bias=decoder_bias, loss_factor=loss_factor)
+            dec_nats = dec_w * dec_sq_err
+            loss_dec = (dec_nats / img_dims).mean()
+
         loss_total = float(prior_weight) * loss_prior + loss_dec
 
         prior_bpd = (prior_nats / (LN2 * lat_dims)).mean()
@@ -147,9 +157,14 @@ def parse_args():
     ul.add_argument("--ul_enc_channels", type=int, default=64, help="base channels of UL encoder E_psi")
     ul.add_argument("--ul_adapter_type", choices=["mlp", "conv"], default="mlp", help="UL adapter type for --space ul_dino")
     ul.add_argument("--ul_adapter_hidden", type=int, default=256, help="hidden channels of DINOv2 UL adapter")
-    ul.add_argument("--ul_dec_channels", type=int, default=32, help="base channels of train-only UL decoder D_omega (multiple of 32)")
-    ul.add_argument("--ul_decoder_bias", type=float, default=4.0, help="sigmoid weighting bias b in decoder loss")
-    ul.add_argument("--ul_loss_factor", type=float, default=2.5, help="decoder loss factor c_lf")
+    ul.add_argument("--ul_decoder_type", choices=["diff", "det"], default="diff",
+                    help="train-only UL decoder: 'diff' (diffusion U-Net) or 'det' (deterministic L1+gradient CNN)")
+    ul.add_argument("--ul_dec_channels", type=int, default=32, help="base channels of train-only UL decoder D_omega (multiple of 32 for diff)")
+    ul.add_argument("--ul_det_channels", type=int, default=64, help="base channels of deterministic UL decoder (--ul_decoder_type det)")
+    ul.add_argument("--ul_det_weight", type=float, default=10.0, help="L1+grad loss weight for --ul_decoder_type det")
+    ul.add_argument("--ul_det_grad_weight", type=float, default=1.0, help="relative weight of spatial gradient L1 for --ul_decoder_type det")
+    ul.add_argument("--ul_decoder_bias", type=float, default=4.0, help="sigmoid weighting bias b in diffusion decoder loss")
+    ul.add_argument("--ul_loss_factor", type=float, default=2.5, help="diffusion decoder loss factor c_lf")
     ul.add_argument("--ul_prior_warmup_epochs", type=int, default=5,
                     help="linearly ramp prior weight 0.1->1.0 over first N epochs to prevent early posterior collapse")
     ul.add_argument("--ul_recon_steps", type=int, default=25, help="ODE steps for diagnostic UL reconstruction PSNR")
@@ -429,19 +444,29 @@ def main():
         ul_prior = build_unet_for_space(
             args, in_channels=ul_channels, num_classes=num_classes, latent_spatial=sample_shape[1]
         )
-        ul_decoder = ULDiffusionDecoder(
-            img_channels=3,
-            latent_channels=ul_channels,
-            downsample=ul_downsample,
-            cond_channels=16,
-            model_channels=args.ul_dec_channels,
-            num_res_blocks=2,
-            channel_mult=(1, 2, 2, 4),
-            attention_resolutions=(8,),
-            dropout=args.dropout,
-            num_head_channels=args.num_head_channels,
-            num_classes=num_classes,
-        )
+        if args.ul_decoder_type == "det":
+            ul_decoder = ULDetDecoder(
+                img_channels=3,
+                latent_channels=ul_channels,
+                downsample=ul_downsample,
+                base_channels=args.ul_det_channels,
+                num_res_blocks=2,
+                dropout=0.0,
+            )
+        else:
+            ul_decoder = ULDiffusionDecoder(
+                img_channels=3,
+                latent_channels=ul_channels,
+                downsample=ul_downsample,
+                cond_channels=16,
+                model_channels=args.ul_dec_channels,
+                num_res_blocks=2,
+                channel_mult=(1, 2, 2, 4),
+                attention_resolutions=(8,),
+                dropout=args.dropout,
+                num_head_channels=args.num_head_channels,
+                num_classes=num_classes,
+            )
         model_config = get_model_config(ul_prior)
         encoder_config = ul_encoder.config_dict()
         decoder_config = ul_decoder.config_dict()
@@ -451,10 +476,13 @@ def main():
             "t1": float(ul_t1),
             "channels": int(ul_channels),
             "downsample": int(ul_downsample),
+            "decoder_type": args.ul_decoder_type,
             "decoder_bias": float(args.ul_decoder_bias),
             "loss_factor": float(args.ul_loss_factor),
+            "det_weight": float(args.ul_det_weight),
+            "det_grad_weight": float(args.ul_det_grad_weight),
         }
-        net = _ULSystem(ul_encoder, ul_prior, ul_decoder).to(device)
+        net = _ULSystem(ul_encoder, ul_prior, ul_decoder, decoder_type=args.ul_decoder_type).to(device)
     else:
         net = build_unet_for_space(
             args, in_channels=sample_shape[0], num_classes=num_classes, latent_spatial=sample_shape[1]
@@ -519,10 +547,14 @@ def main():
             p_pri = sum(p.numel() for p in raw_net.prior.parameters()) / 1e6
             p_dec = sum(p.numel() for p in raw_net.decoder.parameters()) / 1e6
             enc_label = "adapter" if args.space == "ul_dino" else "encoder"
+            dec_desc = (
+                f"det_w={args.ul_det_weight}, grad_w={args.ul_det_grad_weight}"
+                if args.ul_decoder_type == "det"
+                else f"b={args.ul_decoder_bias}, c_lf={args.ul_loss_factor}"
+            )
             print(
-                f"UL models: {enc_label} {p_enc:.2f}M + prior {p_pri:.1f}M + train-only decoder {p_dec:.1f}M "
-                f"(sigma0={ul_config['sigma0']:.4f}, t1={ul_config['t1']:.4f}, "
-                f"b={args.ul_decoder_bias}, c_lf={args.ul_loss_factor})"
+                f"UL models: {enc_label} {p_enc:.2f}M + prior {p_pri:.1f}M + train-only {args.ul_decoder_type} decoder {p_dec:.2f}M "
+                f"(sigma0={ul_config['sigma0']:.4f}, t1={ul_config['t1']:.4f}, {dec_desc})"
             )
         else:
             num_params = sum(p.numel() for p in raw_net.parameters()) / 1e6
@@ -584,6 +616,8 @@ def main():
                             loss_factor=args.ul_loss_factor,
                             extra=extra,
                             prior_weight=prior_weight,
+                            det_weight=args.ul_det_weight,
+                            det_grad_weight=args.ul_det_grad_weight,
                         )
                     prior_sum += l_prior.float()
                     dec_sum += l_dec.float()
