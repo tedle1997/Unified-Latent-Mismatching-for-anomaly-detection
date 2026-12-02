@@ -410,7 +410,7 @@ def make_fig3():
 
 
 # =============================================================================
-# Figure 4: Qualitative Localization Heatmaps (A0 vs Vanilla B-64 vs Fix-2 B-64/B-128)
+# Figure 4: Qualitative Localization Heatmaps (A0 vs A1 Frozen SD-VAE vs Fix-2 B-64/B-128)
 # =============================================================================
 def crop_vis_panel(vis_path: Path, panel_idx: int) -> np.ndarray:
     """Extract panel 0 (input), 1 (heatmap), or 2 (ground truth) from evaluate.py vis PNG."""
@@ -438,10 +438,10 @@ def make_fig4():
         ("zipper", "split_teeth_014", "zipper\n(structure)"),
     ]
     runs = [
-        ("A0 Pixel\n(267 ms)", "A0_pixel_uni_ep0600_min"),
-        ("B-64 Vanilla UL\n(Diff. Dec, 90 ms)", "B_64_ul_s008_min"),
-        ("B-64 UL + Fix-2\n(Det Dec, 90 ms)", "B_64_ul_det_s008_min"),
-        ("B-128 UL + Fix-2\n(Det Dec, 268 ms)", "B_128_ul_det_s008_min"),
+        ("A0 Pixel\n(128×128×3, 267 ms)", "A0_pixel_uni_ep0600_min"),
+        ("A1 Frozen SD-VAE\n(32×32×4, 66 ms)", "A1_vae_uni_ep0600_min"),
+        ("B-64 UL + Fix-2\n(64×64×8, 90 ms)", "B_64_ul_det_s008_min"),
+        ("B-128 UL + Fix-2\n(128×128×3, 268 ms)", "B_128_ul_det_s008_min"),
     ]
     ap_maps = {run: load_per_image_ap(run) for _, run in runs}
 
@@ -491,7 +491,7 @@ def make_fig4():
                 ax.set_title(col_titles[c_idx], fontsize=9.8, fontweight="bold", pad=8)
 
     fig.suptitle(
-        "Qualitative Anomaly Maps (Decoder Discarded at Test Time): Fix-2 Recovers Texture Defects While Keeping Geometric Gains",
+        "Qualitative Anomaly Maps (Decoder Discarded at Test Time): From-Scratch UL + Fix-2 vs. Pixel (A0) & Frozen SD-VAE (A1)",
         fontsize=12.0,
         fontweight="bold",
         y=0.995,
