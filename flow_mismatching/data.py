@@ -7,6 +7,7 @@
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -61,6 +62,7 @@ class TrainDataset(Dataset):
         img_size: int,
         mean: Sequence[float],
         std: Sequence[float],
+        cache_images: bool = False,
     ):
         self.class_names = list(class_names)
         self.files: List[Path] = []
@@ -72,11 +74,21 @@ class TrainDataset(Dataset):
         if not self.files:
             raise RuntimeError(f"No training images found under {data_root}/<class>/train/good")
         self.transform = image_transform(img_size, mean, std)
+        self._cached_images: Optional[torch.Tensor] = None
+        if cache_images:
+            def _load_one(path: Path) -> torch.Tensor:
+                with Image.open(path) as img:
+                    return self.transform(img.convert("RGB"))
+
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                self._cached_images = torch.stack(list(pool.map(_load_one, self.files)), dim=0)
 
     def __len__(self) -> int:
         return len(self.files)
 
     def __getitem__(self, idx: int) -> Tuple[torch.Tensor, int]:
+        if self._cached_images is not None:
+            return self._cached_images[idx], self.labels[idx]
         image = Image.open(self.files[idx]).convert("RGB")
         return self.transform(image), self.labels[idx]
 

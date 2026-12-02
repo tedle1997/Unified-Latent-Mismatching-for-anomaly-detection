@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Runner for MVTec-LOCO comparison: Frozen SD-VAE (A1, already trained) Pareto
+# Runner for MVTec-LOCO comparison: Pixel baseline (A0), Frozen SD-VAE (A1, already trained) Pareto
 # + Fix-2 UL B-64 (2x) and B-128 (1x) training & full evaluation suite.
 #
-# Usage: bash scripts/run_loco_ul_det.sh {a1_pareto|b64_det|b128_det|all}
+# Usage: bash scripts/run_loco_ul_det.sh {a0_pixel|a1_pareto|b64_det|b128_det|all}
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -39,6 +39,29 @@ eval_suite_ul() {
     python evaluate.py --dataset mvtec_loco --data_root "$DATA_LOCO" --ckpt "$ckpt" \
       --aggregation min --num_paths "$K" --num_steps "$T" --no-diag_bitrate \
       --output_dir "${RESULTS_DIR}/pareto_${tag}_ep0600_k${K}x${T}"
+  done
+}
+
+run_a0_pixel() {
+  echo "[$(date)] === [a0_pixel] Train LOCO A0 pixel baseline (128x128x3, 600 ep, bs=32) ==="
+  local rdir="${RUNS_DIR}/LOCO_A0_pixel_uni"
+  mkdir -p "$rdir"
+  python train.py \
+    --dataset mvtec_loco --space pixel --data_root "$DATA_LOCO" \
+    --no-class_cond --cache_images --epochs 600 --batch_size 32 --save_every 100 --num_samples 16 \
+    --seed 0 --output_dir "$rdir" --resume 2>&1 | tee -a "${rdir}/train.log"
+
+  local ckpt="${rdir}/ckpt_epoch0600.pt"
+  echo "[$(date)] === [LOCO_A0_pixel_uni] Eval: min, mean, and KxT Pareto ==="
+  python evaluate.py --dataset mvtec_loco --data_root "$DATA_LOCO" --ckpt "$ckpt" \
+    --aggregation min --num_workers 0 --save_vis --output_dir "${RESULTS_DIR}/LOCO_A0_pixel_uni_ep0600_min"
+  python evaluate.py --dataset mvtec_loco --data_root "$DATA_LOCO" --ckpt "$ckpt" \
+    --aggregation mean --num_workers 0 --output_dir "${RESULTS_DIR}/LOCO_A0_pixel_uni_ep0600_mean"
+  for kt in "1 1" "2 3" "4 5"; do
+    read -r K T <<< "$kt"
+    python evaluate.py --dataset mvtec_loco --data_root "$DATA_LOCO" --ckpt "$ckpt" \
+      --aggregation min --num_paths "$K" --num_steps "$T" --num_workers 0 \
+      --output_dir "${RESULTS_DIR}/pareto_LOCO_A0_pixel_ep0600_k${K}x${T}"
   done
 }
 
@@ -87,16 +110,18 @@ run_b128_det() {
 
 STAGE="${1:-}"
 case "$STAGE" in
+  a0_pixel)  run_a0_pixel ;;
   a1_pareto) run_a1_pareto ;;
   b64_det)   run_b64_det ;;
   b128_det)  run_b128_det ;;
   all)
+    run_a0_pixel
     run_a1_pareto
     run_b64_det
     run_b128_det
     ;;
   *)
-    echo "Usage: bash scripts/run_loco_ul_det.sh {a1_pareto|b64_det|b128_det|all}"
+    echo "Usage: bash scripts/run_loco_ul_det.sh {a0_pixel|a1_pareto|b64_det|b128_det|all}"
     exit 1
     ;;
 esac

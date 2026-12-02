@@ -182,6 +182,11 @@ def parse_args():
     parser.add_argument("--tf32", action=argparse.BooleanOptionalAction, default=True, help="allow TF32 on Ampere+")
     parser.add_argument("--compile", action="store_true", help="compile model with torch.compile")
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument(
+        "--cache_images",
+        action="store_true",
+        help="Preload transformed training images into RAM (deterministic transform, sets num_workers=0)",
+    )
     parser.add_argument("--seed", type=int, default=0)
 
     parser.add_argument("--save_every", type=int, default=500, help="save a checkpoint every N epochs")
@@ -370,7 +375,14 @@ def main():
         if not args.data_root:
             raise SystemExit(f"--data_root is required when --space {args.space}")
         class_names = discover_classes(args.data_root, "train")
-        dataset = TrainDataset(args.data_root, class_names, args.img_size, mean, std)
+        dataset = TrainDataset(
+            args.data_root,
+            class_names,
+            args.img_size,
+            mean,
+            std,
+            cache_images=args.cache_images,
+        )
         if args.space == "pixel":
             sample_shape = (3, args.img_size, args.img_size)
         else:
@@ -409,7 +421,7 @@ def main():
 
     num_classes = len(class_names) if args.class_cond else None
     sampler = DistributedSampler(dataset, shuffle=True, seed=args.seed) if distributed else None
-    use_workers = args.num_workers if args.space not in ("vae", "ul_stage2") else 0
+    use_workers = 0 if (args.space in ("vae", "ul_stage2") or args.cache_images) else args.num_workers
     loader = DataLoader(
         dataset,
         batch_size=args.batch_size,
